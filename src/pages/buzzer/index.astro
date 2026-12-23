@@ -1,0 +1,997 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+---
+
+<BaseLayout title="Buzzer" description="Multiplayer quiz buzzer">
+	<main class="wrapper stack gap-8 buzzer">
+		<h1>Buzzer</h1>
+
+		<!-- Landing -->
+		<section data-view="landing" class="card stack gap-4">
+			<button id="btn-host" class="btn primary">Host a game</button>
+			<button id="btn-join" class="btn">Join a game</button>
+		</section>
+
+		<!-- Join form -->
+		<section data-view="join" class="card stack gap-4" hidden>
+			<h2>Join a game</h2>
+			<form id="join-form" class="stack gap-4">
+				<label>
+					Room code
+					<input id="join-code" maxlength="4" autocomplete="off" autocapitalize="characters" required />
+				</label>
+				<label>
+					Your name
+					<input id="join-name" maxlength="20" autocomplete="off" required />
+				</label>
+				<button type="submit" class="btn primary">Join</button>
+			</form>
+			<p id="join-status" class="status" role="status"></p>
+		</section>
+
+		<!-- Host view -->
+		<section data-view="host" class="card stack gap-4" hidden>
+			<h2>Hosting</h2>
+			<p>Room code: <strong id="host-code" class="code">----</strong></p>
+			<canvas id="host-qr"></canvas>
+			<p id="host-link" class="status"></p>
+
+			<div id="host-banner" class="banner" data-phase="idle" role="status" aria-live="polite"></div>
+
+			<div class="controls">
+				<button id="btn-open" class="btn primary">Open buzzers</button>
+				<button id="btn-reset" class="btn">Reset / next question</button>
+				<button id="btn-sound" class="btn wide">Sound on</button>
+			</div>
+
+			<h3>Players</h3>
+			<ul id="host-players" class="roster"></ul>
+		</section>
+
+		<!-- Player play view -->
+		<section data-view="play" class="stack gap-4" hidden>
+			<p id="play-status" class="status">Connected</p>
+			<button id="buzz-btn" class="buzz" type="button" data-state="idle" aria-live="polite" disabled>
+				Waiting for host...
+			</button>
+			<ul id="play-scores" class="scores"></ul>
+			<button id="btn-leave" class="btn" type="button">Leave game</button>
+		</section>
+	</main>
+</BaseLayout>
+
+<script>
+	import Peer from 'peerjs';
+	import type { DataConnection } from 'peerjs';
+	import QRCode from 'qrcode';
+
+	const ROOM_PREFIX = 'buzz-';
+	const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I or O
+	const MAX_CODE_ATTEMPTS = 5;
+
+	const JOIN_TIMEOUT_MS = 10000; // per join attempt
+	const PING_INTERVAL_MS = 5000;
+	const PLAYER_TIMEOUT_MS = 15000; // player: a ping unanswered this long => host is gone
+	const HOST_TIMEOUT_MS = 20000; // host: a player silent this long => offline
+	const RETRY_DELAY_MS = 3000;
+	const MAX_RESUME_ATTEMPTS = 10;
+	const SESSION_KEY = 'buzzer-session';
+
+	// ---------- protocol ----------
+	type Phase = 'idle' | 'open' | 'locked';
+	type GameState = { phase: Phase; winner: string | null };
+	type PlayerInfo = { name: string; connected: boolean; score: number };
+
+	// Player -> Host
+	type ClientMessage =
+		| { type: 'join'; name: string; clientId: string }
+		| { type: 'buzz' }
+		| { type: 'ping' };
+
+	// Host -> Players
+	type HostMessage =
+		| { type: 'welcome'; players: PlayerInfo[]; state: GameState }
+		| { type: 'players'; players: PlayerInfo[] }
+		| { type: 'state'; phase: Phase; winner: string | null }
+		| { type: 'reject'; reason: string }
+		| { type: 'kicked' }
+		| { type: 'pong' }
+		| { type: 'ended' };
+
+	// ---------- view routing ----------
+	function show(name: string) {
+		document.querySelectorAll<HTMLElement>('[data-view]').forEach((el) => {
+			el.hidden = el.dataset.view !== name;
+		});
+	}
+
+	const params = new URLSearchParams(location.search);
+	const roomParam = (params.get('room') ?? '').trim().toUpperCase();
+	const codeInput = document.getElementById('join-code') as HTMLInputElement;
+
+	// ---------- screen wake lock (host + players) ----------
+	let wakeLock: WakeLockSentinel | null = null;
+	let wantWakeLock = false;
+
+	async function acquireWakeLock() {
+		// Needs https (GitHub Pages is) and a visible tab; the browser drops it when the tab hides.
+		if (!wantWakeLock || wakeLock || !('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+		try {
+			const lock = await navigator.wakeLock.request('screen');
+			wakeLock = lock;
+			lock.addEventListener('release', () => {
+				if (wakeLock === lock) wakeLock = null;
+			});
+		} catch (e) {
+			console.warn('Wake lock unavailable', e);
+		}
+	}
+
+	function releaseWakeLock() {
+		wantWakeLock = false;
+		wakeLock?.release().catch(() => {});
+		wakeLock = null;
+	}
+
+	// ====================================================
+	// HOST
+	// ====================================================
+	type PlayerEntry = {
+		conn: DataConnection;
+		connected: boolean;
+		score: number;
+		clientId: string;
+		lastSeen: number;
+	};
+	const players = new Map<string, PlayerEntry>();
+	let hostPeer: Peer | null = null;
+	let phase: Phase = 'idle';
+	let winner: string | null = null;
+
+	const hostCodeEl = document.getElementById('host-code')!;
+	const hostLinkEl = document.getElementById('host-link')!;
+	const hostQrEl = document.getElementById('host-qr') as HTMLCanvasElement;
+	const hostPlayersEl = document.getElementById('host-players')!;
+	const hostBannerEl = document.getElementById('host-banner')!;
+	const btnOpen = document.getElementById('btn-open') as HTMLButtonElement;
+	const btnReset = document.getElementById('btn-reset') as HTMLButtonElement;
+	const btnSound = document.getElementById('btn-sound') as HTMLButtonElement;
+
+	function generateCode(): string {
+		const bytes = crypto.getRandomValues(new Uint8Array(4));
+		return Array.from(bytes, (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
+	}
+
+	function startHosting(attempt = 1) {
+		const code = generateCode();
+		const peer = new Peer(ROOM_PREFIX + code);
+		hostPeer = peer;
+
+		peer.on('open', () => showRoom(code));
+		peer.on('connection', handleConnection);
+		peer.on('error', (err) => {
+			if (err.type === 'unavailable-id' && attempt < MAX_CODE_ATTEMPTS) {
+				peer.destroy();
+				startHosting(attempt + 1); // code collision: try a new one
+			} else {
+				hostLinkEl.textContent = `Couldn't create the room (${err.type}). Refresh to try again.`;
+			}
+		});
+	}
+
+	async function showRoom(code: string) {
+		const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+		const url = `${location.origin}${base}/buzzer/?room=${code}`;
+
+		hostCodeEl.textContent = code;
+		hostLinkEl.textContent = url;
+		try {
+			await QRCode.toCanvas(hostQrEl, url, { width: 240, margin: 2 });
+		} catch (e) {
+			console.error('QR render failed', e);
+		}
+		renderPlayers();
+		renderHostState();
+	}
+
+	// ----- host sound -----
+	let audioCtx: AudioContext | null = null;
+	let soundOn = true;
+
+	// Must be called from a user gesture (we call it from the Host button click).
+	function ensureAudio() {
+		audioCtx ??= new AudioContext();
+		if (audioCtx.state === 'suspended') audioCtx.resume();
+	}
+
+	function playBuzzSound() {
+		if (!soundOn || !audioCtx) return;
+		const t = audioCtx.currentTime;
+		const osc = audioCtx.createOscillator();
+		const gain = audioCtx.createGain();
+		osc.type = 'square';
+		osc.frequency.setValueAtTime(880, t);
+		osc.frequency.setValueAtTime(660, t + 0.12);
+		gain.gain.setValueAtTime(0.15, t);
+		gain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+		osc.connect(gain).connect(audioCtx.destination);
+		osc.start(t);
+		osc.stop(t + 0.3);
+	}
+
+	function flashBanner() {
+		hostBannerEl.classList.remove('flash');
+		void hostBannerEl.offsetWidth; // restart the CSS animation
+		hostBannerEl.classList.add('flash');
+	}
+
+	// ----- host rendering -----
+	function miniButton(text: string, action: string, name: string, label: string) {
+		const b = document.createElement('button');
+		b.type = 'button';
+		b.className = 'mini';
+		b.textContent = text;
+		b.dataset.action = action;
+		b.dataset.name = name;
+		b.setAttribute('aria-label', label);
+		return b;
+	}
+
+	function renderPlayers() {
+		hostPlayersEl.replaceChildren();
+		if (players.size === 0) {
+			const li = document.createElement('li');
+			li.textContent = 'Waiting for players...';
+			hostPlayersEl.append(li);
+			return;
+		}
+		for (const [name, p] of players) {
+			const li = document.createElement('li');
+			if (winner === name) li.classList.add('winner');
+			if (!p.connected) li.classList.add('offline');
+
+			const label = document.createElement('span');
+			label.className = 'pname';
+			// textContent: names are user input
+			label.textContent = `${winner === name ? '-> ' : ''}${name}${p.connected ? '' : ' (offline)'}`;
+
+			const score = document.createElement('span');
+			score.className = 'score';
+			score.textContent = String(p.score);
+
+			li.append(
+				label,
+				miniButton('−', 'minus', name, `Subtract a point from ${name}`),
+				score,
+				miniButton('+', 'plus', name, `Add a point to ${name}`),
+				miniButton('Kick', 'kick', name, `Remove ${name} from the game`),
+			);
+			hostPlayersEl.append(li);
+		}
+	}
+
+	function renderHostState() {
+		hostBannerEl.dataset.phase = phase;
+		hostBannerEl.textContent =
+			phase === 'locked'
+				? `${winner} buzzed first!`
+				: phase === 'open'
+					? 'Buzzers OPEN'
+					: 'Buzzers closed';
+		btnOpen.disabled = phase !== 'idle';
+		btnReset.disabled = phase === 'idle';
+	}
+
+	// ----- host messaging -----
+	function playerList(): PlayerInfo[] {
+		return [...players].map(([name, p]) => ({ name, connected: p.connected, score: p.score }));
+	}
+
+	function sendTo(conn: DataConnection, msg: HostMessage) {
+		if (conn.open) conn.send(msg);
+	}
+
+	function broadcast(msg: HostMessage) {
+		for (const p of players.values()) {
+			if (p.connected) sendTo(p.conn, msg);
+		}
+	}
+
+	function broadcastPlayers() {
+		broadcast({ type: 'players', players: playerList() });
+		renderPlayers();
+	}
+
+	function broadcastState() {
+		broadcast({ type: 'state', phase, winner });
+		renderHostState();
+		renderPlayers(); // refreshes the winner mark
+	}
+
+	// ----- host game actions -----
+	function openBuzzers() {
+		if (phase !== 'idle') return;
+		phase = 'open';
+		winner = null;
+		broadcastState();
+	}
+
+	function resetRound() {
+		phase = 'idle';
+		winner = null;
+		broadcastState();
+	}
+
+	// The host handles messages one at a time in arrival order, so the first
+	// buzz processed always wins and every later one sees phase === 'locked'.
+	function registerBuzz(name: string) {
+		if (phase !== 'open') return;
+		winner = name;
+		phase = 'locked';
+		broadcastState();
+		flashBanner();
+		playBuzzSound();
+	}
+
+	function adjustScore(name: string, delta: number) {
+		const entry = players.get(name);
+		if (!entry) return;
+		entry.score += delta;
+		broadcastPlayers();
+	}
+
+	function kickPlayer(name: string) {
+		const entry = players.get(name);
+		if (!entry) return;
+
+		players.delete(name); // done first, so the conn's close handler becomes a no-op
+		if (entry.connected) {
+			const conn = entry.conn;
+			sendTo(conn, { type: 'kicked' });
+			setTimeout(() => conn.close(), 150); // give the message time to flush
+		}
+
+		broadcastPlayers();
+		if (winner === name) resetRound(); // the winner left: void the round
+	}
+
+	// ----- host connection handling -----
+	function handleConnection(conn: DataConnection) {
+		let name: string | null = null;
+
+		conn.on('data', (raw) => {
+			const msg = raw as { type?: string; name?: unknown; clientId?: unknown };
+
+			// Any message from the live connection counts as a sign of life.
+			if (name) {
+				const e = players.get(name);
+				if (e && e.conn === conn) e.lastSeen = Date.now();
+			}
+
+			if (msg?.type === 'join') {
+				if (name) return; // already joined on this connection
+
+				const wanted = String(msg.name ?? '').trim().slice(0, 20);
+				const clientId = String(msg.clientId ?? '').slice(0, 64);
+				if (!wanted) {
+					sendTo(conn, { type: 'reject', reason: 'empty-name' });
+					return;
+				}
+
+				const existing = players.get(wanted);
+				const sameClient = !!existing && clientId !== '' && existing.clientId === clientId;
+				if (existing?.connected && !sameClient) {
+					sendTo(conn, { type: 'reject', reason: 'name-taken' });
+					return;
+				}
+
+				// New player, a disconnected player returning, or the same browser tab
+				// reconnecting while the host still thinks its old connection is alive.
+				// Keep the score. Replacing the entry makes the old conn's close handler a no-op.
+				name = wanted;
+				players.set(name, {
+					conn,
+					connected: true,
+					score: existing?.score ?? 0,
+					clientId,
+					lastSeen: Date.now(),
+				});
+				if (existing?.connected && existing.conn !== conn) existing.conn.close(); // drop the stale connection
+				sendTo(conn, { type: 'welcome', players: playerList(), state: { phase, winner } });
+				broadcastPlayers();
+			} else if (msg?.type === 'buzz') {
+				// Only accept buzzes from the live connection of a joined player.
+				if (!name || players.get(name)?.conn !== conn) return;
+				registerBuzz(name);
+			} else if (msg?.type === 'ping') {
+				if (name && players.get(name)?.conn === conn) sendTo(conn, { type: 'pong' });
+			}
+		});
+
+		conn.on('close', () => {
+			if (!name) return;
+			const entry = players.get(name);
+			if (entry && entry.conn === conn && entry.connected) {
+				entry.connected = false;
+				broadcastPlayers();
+			}
+		});
+	}
+
+	// Heartbeat sweep: mark players offline if they've gone silent (dead connection, locked phone...).
+	setInterval(() => {
+		const now = Date.now();
+		const dropped: DataConnection[] = [];
+		for (const entry of players.values()) {
+			if (entry.connected && now - entry.lastSeen > HOST_TIMEOUT_MS) {
+				entry.connected = false;
+				dropped.push(entry.conn);
+			}
+		}
+		if (dropped.length) {
+			broadcastPlayers();
+			dropped.forEach((c) => c.close());
+		}
+	}, PING_INTERVAL_MS);
+
+	// Roster buttons (one delegated listener; the list is rebuilt on every update).
+	hostPlayersEl.addEventListener('click', (e) => {
+		const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
+		if (!btn) return;
+		const name = btn.dataset.name!;
+		switch (btn.dataset.action) {
+			case 'plus':
+				adjustScore(name, 1);
+				break;
+			case 'minus':
+				adjustScore(name, -1);
+				break;
+			case 'kick':
+				kickPlayer(name);
+				break;
+		}
+	});
+
+	btnOpen.addEventListener('click', openBuzzers);
+	btnReset.addEventListener('click', resetRound);
+	btnSound.addEventListener('click', () => {
+		soundOn = !soundOn;
+		btnSound.textContent = soundOn ? 'Sound on' : 'Sound off';
+		if (soundOn) ensureAudio();
+	});
+
+	// Tell players we're leaving (best effort), and free the room ID promptly.
+	addEventListener('beforeunload', () => {
+		if (hostPeer) {
+			broadcast({ type: 'ended' });
+			hostPeer.destroy();
+		}
+	});
+
+	// ====================================================
+	// PLAYER
+	// ====================================================
+	type Session = { code: string; name: string; clientId: string };
+
+	const joinForm = document.getElementById('join-form') as HTMLFormElement;
+	const joinNameInput = document.getElementById('join-name') as HTMLInputElement;
+	const joinBtn = joinForm.querySelector('button[type="submit"]') as HTMLButtonElement;
+	const joinStatusEl = document.getElementById('join-status')!;
+	const playStatusEl = document.getElementById('play-status')!;
+	const buzzBtn = document.getElementById('buzz-btn') as HTMLButtonElement;
+	const scoresEl = document.getElementById('play-scores')!;
+	const btnLeave = document.getElementById('btn-leave') as HTMLButtonElement;
+
+	let session: Session | null = null;
+	let playerPeer: Peer | null = null;
+	let hostConn: DataConnection | null = null;
+	let attemptTimer: number | undefined;
+	let retryTimer: number | undefined;
+	let pingTimer: number | undefined;
+	let pendingPingSince: number | null = null; // oldest unanswered ping
+	let joined = false;
+	let reconnecting = false;
+	let attempts = 0;
+	let myPlayers: PlayerInfo[] = [];
+	let myState: GameState = { phase: 'idle', winner: null };
+	let iBuzzed = false; // local "I tapped" state, shown before the host confirms
+
+	const REJECT_MESSAGES: Record<string, string> = {
+		'name-taken': 'That name is already taken in this room.',
+		'empty-name': 'Please enter a name.',
+	};
+
+	// ----- session persistence (survives refresh, not a new tab) -----
+	function loadSession(): Session | null {
+		try {
+			const s = JSON.parse(sessionStorage.getItem(SESSION_KEY) ?? 'null');
+			if (s && typeof s.code === 'string' && typeof s.name === 'string' && typeof s.clientId === 'string') {
+				return s as Session;
+			}
+		} catch {}
+		return null;
+	}
+
+	function saveSession() {
+		try {
+			if (session) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+		} catch {}
+	}
+
+	function clearSession() {
+		try {
+			sessionStorage.removeItem(SESSION_KEY);
+		} catch {}
+	}
+
+	function newClientId(): string {
+		// getRandomValues (not randomUUID) so it also works over plain-http LAN dev.
+		return Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('');
+	}
+
+	// ----- player rendering -----
+	type ButtonState = 'idle' | 'open' | 'pending' | 'won' | 'lost';
+
+	function buttonState(): ButtonState {
+		if (!joined) return 'idle';
+		if (myState.phase === 'locked') return myState.winner === session?.name ? 'won' : 'lost';
+		if (iBuzzed) return 'pending'; // I tapped; the host hasn't confirmed yet
+		return myState.phase === 'open' ? 'open' : 'idle';
+	}
+
+	function renderScores() {
+		scoresEl.replaceChildren();
+		const sorted = [...myPlayers].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+		for (const p of sorted) {
+			const li = document.createElement('li');
+			if (p.name === session?.name) li.classList.add('me');
+			if (!p.connected) li.classList.add('offline');
+
+			const name = document.createElement('span');
+			name.className = 'pname';
+			name.textContent = p.connected ? p.name : `${p.name} (offline)`; // user input: textContent only
+
+			const score = document.createElement('span');
+			score.className = 'score';
+			score.textContent = String(p.score);
+
+			li.append(name, score);
+			scoresEl.append(li);
+		}
+	}
+
+	function renderPlay() {
+		const s = buttonState();
+		buzzBtn.dataset.state = s;
+		buzzBtn.disabled = s !== 'open';
+		buzzBtn.textContent = !joined
+			? 'Reconnecting...'
+			: s === 'won'
+				? 'YOU buzzed first!'
+				: s === 'lost'
+					? `${myState.winner} buzzed first!`
+					: s === 'pending'
+						? 'BUZZED!'
+						: s === 'open'
+							? 'BUZZ!'
+							: 'Waiting for host...';
+		renderScores();
+	}
+
+	// Apply a state change from the host (not used for the welcome snapshot, so late joiners don't buzz).
+	function applyState(next: GameState) {
+		const was = myState.phase;
+		myState = next;
+		if (next.phase !== 'locked') iBuzzed = false; // new round: clear the local state
+		if (next.phase === 'locked' && was !== 'locked') {
+			navigator.vibrate?.(next.winner === session?.name ? [120, 60, 120] : 250);
+		}
+		renderPlay();
+	}
+
+	function sendBuzz(): boolean {
+		if (!joined || !hostConn?.open) return false;
+		const msg: ClientMessage = { type: 'buzz' };
+		hostConn.send(msg);
+		return true;
+	}
+
+	function tryBuzz() {
+		if (myState.phase !== 'open' || iBuzzed) return; // also dedupes pointerdown + click
+		if (!sendBuzz()) return;
+		iBuzzed = true;
+		navigator.vibrate?.(40);
+		renderPlay();
+	}
+
+	// ----- connection lifecycle -----
+	function stopPlayerTimers() {
+		clearTimeout(attemptTimer);
+		clearTimeout(retryTimer);
+		clearInterval(pingTimer);
+		pendingPingSince = null;
+	}
+
+	function teardownPeer() {
+		const peer = playerPeer;
+		playerPeer = null; // set first so stale events from destroy() are ignored
+		hostConn = null;
+		peer?.destroy();
+	}
+
+	// Give up and return to the join form (also forgets the saved session).
+	function leaveGame(message: string) {
+		stopPlayerTimers();
+		teardownPeer();
+		joined = false;
+		reconnecting = false;
+		iBuzzed = false;
+		attempts = 0;
+		releaseWakeLock();
+		if (session) {
+			codeInput.value = session.code; // prefill so rejoining is quick
+			joinNameInput.value = session.name;
+		}
+		session = null;
+		clearSession();
+		joinBtn.disabled = false;
+		joinStatusEl.textContent = message;
+		show('join');
+	}
+
+	// A joined connection died: stay on the buzz screen and keep trying to get back in.
+	function connectionLost() {
+		if (!session || !joined) return;
+		stopPlayerTimers();
+		teardownPeer();
+		joined = false;
+		reconnecting = true;
+		iBuzzed = false;
+		attempts = 0;
+		playStatusEl.textContent = 'Host disconnected. Reconnecting...';
+		renderPlay();
+		retryTimer = window.setTimeout(() => attemptJoin('resume'), 500);
+	}
+
+	function failAttempt(mode: 'fresh' | 'resume', message: string) {
+		if (mode === 'fresh') {
+			leaveGame(message);
+			return;
+		}
+		stopPlayerTimers();
+		teardownPeer();
+		attempts++;
+		if (attempts >= MAX_RESUME_ATTEMPTS) {
+			leaveGame("Couldn't reconnect to the host. The game may have ended.");
+			return;
+		}
+		playStatusEl.textContent = `Reconnecting... (${attempts}/${MAX_RESUME_ATTEMPTS})`;
+		retryTimer = window.setTimeout(() => attemptJoin('resume'), RETRY_DELAY_MS);
+	}
+
+	// ----- player heartbeat -----
+	function heartbeatTick() {
+		if (!joined) return;
+		const now = Date.now();
+		const timedOut = pendingPingSince !== null && now - pendingPingSince > PLAYER_TIMEOUT_MS;
+		if (!hostConn?.open || timedOut) {
+			connectionLost();
+			return;
+		}
+		if (pendingPingSince === null) pendingPingSince = now;
+		const msg: ClientMessage = { type: 'ping' };
+		hostConn.send(msg);
+	}
+
+	function startHeartbeat() {
+		clearInterval(pingTimer);
+		pendingPingSince = null;
+		pingTimer = window.setInterval(heartbeatTick, PING_INTERVAL_MS);
+	}
+
+	// One join attempt. 'fresh' = the user pressed Join (failures go back to the form);
+	// 'resume' = refresh or dropped connection (failures retry quietly, then give up).
+	function attemptJoin(mode: 'fresh' | 'resume') {
+		if (!session) return;
+		const { code, name, clientId } = session;
+
+		const peer = new Peer();
+		playerPeer = peer;
+
+		attemptTimer = window.setTimeout(() => {
+			if (playerPeer === peer && !joined) {
+				failAttempt(mode, "Couldn't reach the host. Check the code and your connection, then try again.");
+			}
+		}, JOIN_TIMEOUT_MS);
+
+		peer.on('open', () => {
+			if (playerPeer !== peer) return;
+			const conn = peer.connect(ROOM_PREFIX + code, { reliable: true });
+			hostConn = conn;
+
+			conn.on('open', () => {
+				const msg: ClientMessage = { type: 'join', name, clientId };
+				conn.send(msg);
+			});
+
+			conn.on('data', (raw) => {
+				if (playerPeer !== peer) return;
+				pendingPingSince = null; // any message proves the host is alive
+				const msg = raw as HostMessage;
+
+				switch (msg?.type) {
+					case 'welcome':
+						joined = true;
+						reconnecting = false;
+						attempts = 0;
+						clearTimeout(attemptTimer);
+						clearTimeout(retryTimer);
+						joinStatusEl.textContent = '';
+						myPlayers = msg.players;
+						myState = msg.state;
+						iBuzzed = false;
+						saveSession();
+						playStatusEl.textContent = `Connected as ${name} in room ${code}`;
+						renderPlay();
+						show('play');
+						startHeartbeat();
+						wantWakeLock = true;
+						acquireWakeLock();
+						break;
+					case 'players':
+						myPlayers = msg.players;
+						renderPlay();
+						break;
+					case 'state':
+						applyState({ phase: msg.phase, winner: msg.winner });
+						break;
+					case 'reject':
+						leaveGame(REJECT_MESSAGES[msg.reason] ?? 'The host rejected your join request.');
+						break;
+					case 'kicked':
+						leaveGame('You were removed from the game by the host.');
+						break;
+					case 'ended':
+						leaveGame('The host ended the game.');
+						break;
+					case 'pong':
+						break;
+				}
+			});
+
+			conn.on('close', () => {
+				if (playerPeer !== peer) return;
+				if (joined) connectionLost();
+				else failAttempt(mode, 'Connection closed before joining. Try again.');
+			});
+
+			conn.on('error', (err) => {
+				if (playerPeer !== peer || joined) return;
+				failAttempt(mode, `Connection problem (${err.type ?? 'unknown'}). Try again.`);
+			});
+		});
+
+		peer.on('error', (err) => {
+			if (playerPeer !== peer) return;
+			if (joined) {
+				console.warn('peer error after join', err);
+				return; // game traffic is peer-to-peer, so a broker hiccup is harmless
+			}
+			failAttempt(
+				mode,
+				err.type === 'peer-unavailable'
+					? 'Room not found. Check the code and try again.'
+					: `Connection problem (${err.type}). Try again.`,
+			);
+		});
+	}
+
+	joinForm.addEventListener('submit', (e) => {
+		e.preventDefault();
+		if (playerPeer) return; // already connecting
+
+		const code = codeInput.value.trim().toUpperCase();
+		const name = joinNameInput.value.trim().slice(0, 20);
+		if (code.length !== 4 || !name) {
+			joinStatusEl.textContent = 'Enter the 4-letter room code and your name.';
+			return;
+		}
+
+		session = { code, name, clientId: newClientId() };
+		reconnecting = false;
+		attempts = 0;
+		joinBtn.disabled = true;
+		joinStatusEl.textContent = 'Connecting...';
+		attemptJoin('fresh');
+	});
+
+	btnLeave.addEventListener('click', () => leaveGame('You left the game.'));
+
+	// pointerdown fires on touch-down, saving the ~100ms+ a click waits for.
+	buzzBtn.addEventListener('pointerdown', (e) => {
+		e.preventDefault();
+		tryBuzz();
+	});
+	// Keyboard activation (Space/Enter). tryBuzz ignores duplicates from pointerdown.
+	buzzBtn.addEventListener('click', tryBuzz);
+
+	addEventListener('beforeunload', () => playerPeer?.destroy());
+
+	// ====================================================
+	// GLOBAL LISTENERS + INIT
+	// ====================================================
+	document.addEventListener('visibilitychange', () => {
+		if (document.visibilityState !== 'visible') return;
+		acquireWakeLock(); // the browser releases it whenever the tab is hidden
+		heartbeatTick(); // check the connection right away after waking up
+	});
+
+	document.getElementById('btn-host')!.addEventListener('click', () => {
+		clearSession(); // never auto-rejoin as a player from a host tab
+		ensureAudio(); // needs a user gesture
+		wantWakeLock = true;
+		acquireWakeLock();
+		show('host');
+		renderPlayers();
+		renderHostState();
+		startHosting();
+	});
+
+	document.getElementById('btn-join')!.addEventListener('click', () => show('join'));
+
+	function init() {
+		const saved = loadSession();
+		if (saved && (!roomParam || roomParam === saved.code)) {
+			// Refreshed mid-game: rejoin automatically as the same player.
+			session = saved;
+			reconnecting = true;
+			attempts = 0;
+			playStatusEl.textContent = `Rejoining as ${saved.name}...`;
+			renderPlay();
+			show('play');
+			attemptJoin('resume');
+		} else if (roomParam) {
+			clearSession(); // scanning a different room's QR: drop any old session
+			codeInput.value = roomParam;
+			show('join');
+			joinNameInput.focus();
+		} else {
+			show('landing');
+		}
+	}
+	init();
+</script>
+
+<style>
+	.buzzer { max-width: 32rem; margin-inline: auto; padding-block: 2rem; }
+	[hidden] { display: none !important; }
+
+	.card {
+		padding: 1.5rem;
+		border: 1px solid var(--gray-800);
+		border-radius: 1.5rem;
+		background: var(--gradient-subtle);
+		box-shadow: var(--shadow-sm);
+	}
+
+	label { display: grid; gap: 0.35rem; color: var(--gray-300); }
+
+	input {
+		padding: 0.9rem 1rem;
+		font-size: 1.1rem;
+		border-radius: 0.75rem;
+		border: 1px solid var(--gray-700);
+		background: transparent;
+		color: inherit;
+	}
+	#join-code { text-transform: uppercase; letter-spacing: 0.3em; text-align: center; }
+
+	.btn {
+		padding: 1rem 1.25rem;
+		font-size: 1.1rem;
+		border-radius: 0.75rem;
+		border: 1px solid var(--gray-700);
+		background: transparent;
+		color: inherit;
+		cursor: pointer;
+		touch-action: manipulation;
+	}
+	.btn.primary { background: var(--gray-0, #fff); color: var(--gray-999, #000); font-weight: 600; }
+	.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+	.code { font-size: 2.5rem; letter-spacing: 0.3em; }
+	.status { color: var(--gray-300); min-height: 1.5em; }
+
+	/* ----- host controls ----- */
+	.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+	.controls .wide { grid-column: 1 / -1; }
+
+	.banner {
+		padding: 1.25rem;
+		border-radius: 1rem;
+		border: 2px solid var(--gray-700);
+		text-align: center;
+		font-size: 1.6rem;
+		font-weight: 700;
+		overflow-wrap: anywhere;
+	}
+	.banner[data-phase='open'] { border-color: #2ecc71; color: #2ecc71; }
+	.banner[data-phase='locked'] { border-color: #f5b301; color: #f5b301; }
+	.banner.flash { animation: flash 0.9s ease-out; }
+	@keyframes flash {
+		0% { background: #f5b301; color: #000; transform: scale(1.05); }
+		100% { background: transparent; transform: scale(1); }
+	}
+
+	/* The roster is built with JS, so Astro's scoped styles don't reach its children: use :global. */
+	.roster { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+	.roster :global(li) {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--gray-800);
+		border-radius: 0.75rem;
+	}
+	.roster :global(li.winner) { border-color: #f5b301; }
+	.roster :global(li.offline .pname) { opacity: 0.5; }
+	.roster :global(.pname) { flex: 1; overflow-wrap: anywhere; }
+	.roster :global(.score) { min-width: 2ch; text-align: center; font-weight: 600; font-variant-numeric: tabular-nums; }
+	.roster :global(.mini) {
+		padding: 0.35rem 0.7rem;
+		font-size: 1rem;
+		border-radius: 0.5rem;
+		border: 1px solid var(--gray-700);
+		background: transparent;
+		color: inherit;
+		cursor: pointer;
+		touch-action: manipulation;
+	}
+
+	/* ----- player buzz UI ----- */
+	.buzz {
+		width: 100%;
+		height: min(60vh, 30rem);
+		height: min(60dvh, 30rem);
+		min-height: 14rem;
+		padding: 1rem;
+		border: 0;
+		border-radius: 2rem;
+		color: #fff;
+		font-size: clamp(2rem, 9vw, 3.5rem);
+		font-weight: 800;
+		line-height: 1.1;
+		overflow-wrap: anywhere;
+		cursor: pointer;
+		touch-action: manipulation;
+		user-select: none;
+		-webkit-user-select: none;
+		-webkit-tap-highlight-color: transparent;
+		transition: transform 0.05s;
+	}
+	.buzz:disabled { cursor: default; }
+	.buzz[data-state='idle'] { background: var(--gray-800); color: var(--gray-300); }
+	.buzz[data-state='open'] { background: #1faa59; box-shadow: 0 0.5rem 0 #146c39; }
+	.buzz[data-state='open']:active { transform: translateY(0.4rem); box-shadow: 0 0.1rem 0 #146c39; }
+	.buzz[data-state='pending'] { background: #d98e04; animation: pulse 0.6s ease-in-out infinite alternate; }
+	.buzz[data-state='won'] { background: #f5b301; color: #000; }
+	.buzz[data-state='lost'] { background: #b3261e; }
+	@keyframes pulse { from { filter: brightness(1); } to { filter: brightness(1.25); } }
+	@media (prefers-reduced-motion: reduce) {
+		.buzz[data-state='pending'] { animation: none; }
+	}
+
+	/* Scoreboard is built with JS, hence :global (same reason as the host roster). */
+	.scores { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.4rem; }
+	.scores :global(li) {
+		display: flex;
+		gap: 0.5rem;
+		padding: 0.4rem 0.75rem;
+		border: 1px solid var(--gray-800);
+		border-radius: 0.75rem;
+	}
+	.scores :global(li.me) { border-color: var(--gray-300); font-weight: 600; }
+	.scores :global(li.offline) { opacity: 0.5; }
+	.scores :global(.pname) { flex: 1; overflow-wrap: anywhere; }
+	.scores :global(.score) { font-weight: 600; font-variant-numeric: tabular-nums; }
+</style>
